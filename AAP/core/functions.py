@@ -1,243 +1,247 @@
 """
 -- AAP by Barth with SO-100 arm by LEROBOT --
-last update 09/05/2025
-basic functions allowing simplified use
-list of functions :
-                    - read_position
-                    - move_motor_virtual
-                    - relax_all
-                    - lock_all
-                    - center_all
-                    - convert_position
-                    - go_to
-                    - position_0
+
+GitHub repestory : https://github.com/Barth1777/AAP-control
+
+update : 09/05/2025, 07/12/2026
+
+Common motor commands, calibrated position conversions and progressive movements for the SO-100.
+
 """
 from feurt_driver import FEURTDriver
-from config import MOTOR_LIMITS
-import time
-from time import sleep
+from config import MOTOR_LIMITS, HOME_POSITION
 
+from math import isfinite
+import time
 
 
 def read_position(driver: FEURTDriver, motor_id: int) -> int:
     """
-    call read_position from driver and return current position
+    FEURTDriver, int --> int
+
+    Read the encoder position of the given motor.
     """
     return driver.read_position(motor_id)
 
+
+def validate_position(motor_id, position):
+    """
+    int, int --> int
+
+    Check that the encoder position is an integer within the calibrated limits of this motor.
+    """
+
+    lim = MOTOR_LIMITS[motor_id]
+    p_min = min(lim["min"], lim["max"])
+    p_max = max(lim["min"], lim["max"])
+
+    if not isinstance(position, int):
+        raise ValueError("Motor position must be an integer")
+
+    if not p_min <= position <= p_max:
+        raise ValueError(f"Motor {motor_id}: position {position} " f"outside limits [{p_min}, {p_max}]")
+
+    return position
+
+
 def move_motor_virtual(driver: FEURTDriver, motor_id: int, virtual_pos: int, virtual_max=4000):
     """
-    move motor with the specific physical constraints of the arme. 
-    Includes min, max, center and modulo of each motor.
+    FEURTDriver, int, int, int --> None
+
+    Map a position from the virtual range to the real motor range and send it.
     """
-    limits = MOTOR_LIMITS[motor_id]
-    real_min = limits["min"]
-    real_max = limits["max"]
-    modulo = limits["modulo"]
-    travel = (real_max - real_min) % modulo
-    real_pos = (real_min + (virtual_pos / virtual_max) * travel) % modulo
-    driver.move_motor(motor_id, int(real_pos))
 
-def relax_all(driver: FEURTDriver):
-    """
-    relax all motors and reconnect driver
-    """
-    for motor_id in MOTOR_LIMITS.keys():
-        driver.set_torque(motor_id, False)
-        print(f"[INFO] RELAX ALL : Engine {motor_id} released")
-    print("[INFO] RELAX ALL : All engines released")
-    driver.reconnect()
-    
-def lock_all(driver: FEURTDriver):
-    """
-    lock all motors and reconnect driver
-    
-    """
-    for motor_id in MOTOR_LIMITS.keys():
-        driver.set_torque(motor_id, True)
-        print(f"[INFO] LOCK ALL : Engine {motor_id} locked")
-    print("[INFO] LOCK ALL : All engines locked")
-    driver.reconnect()
+    if virtual_max <= 0:
+        raise ValueError("Invalid virtual range")
 
-def center_all(self, step=50, delay=0.05):
-        """
-        centering of all motors
-        """
-        print("[INFO] Centering of all engines")
+    if not 0 <= virtual_pos <= virtual_max:
+        raise ValueError("Virtual position outside limits")
 
-        for motor_id, limits in MOTOR_LIMITS.items():
-            center = limits["center"]
-            min_pos = limits["min"]
-            max_pos = limits["max"]
+    p = driver.convert_position(motor_id, virtual_pos, virtual_max)
 
-            print("="*60)
-            print(f"[INFO] Motor {motor_id} : center={center} | min={min_pos} | max={max_pos}")
+    driver.move_motor(motor_id, p)
 
-            current = self.read_position(motor_id)
-            print(f"[INFO] Current position: {current}")
-
-            # Determine the direction of movement with max/min
-            if current < center:
-                step_value = abs(step)
-            else:
-                step_value = -abs(step)
-
-            pos = current
-            while True:
-                pos += step_value
-
-                if (step_value > 0 and pos >= center) or (step_value < 0 and pos <= center):
-                    break
-
-                if not (min_pos <= pos <= max_pos):
-                    print(f"[WARNING] Position {pos} engine out of limit {motor_id}. stop")
-                    break
-
-                self.move_motor(motor_id, pos)
-                time.sleep(delay)
-
-            self.move_motor(motor_id, center)
-            time.sleep(0.1)
-
-        print("[INFO] Centering completed.")
 
 def convert_position(motor_id, angle):
     """
-    Convert an angle (-180° à 180°) on motor position
-    Respect real range around min/max.
-    """
-    limits = MOTOR_LIMITS[motor_id]
-    center = limits["center"]
-    min_pos = limits["min"]
-    max_pos = limits["max"]
-    modulo = limits["modulo"]
+    int, float --> int
 
-    # Distance center to max (positiv)
-    travel_pos = (max_pos - center) % modulo
-    # Distance center to  min (negative)
-    travel_neg = (center - min_pos) % modulo
+    Map an angle in degrees (-180 to 180) to encoder steps using the calibrated center and ends.
+    """
+
+    if not isfinite(angle) or not -180 <= angle <= 180:
+        raise ValueError("Angle outside virtual range")
+
+    lim = MOTOR_LIMITS[motor_id]
+    p0 = lim["center"]
+    p_min = lim["min"]
+    p_max = lim["max"]
 
     if angle >= 0:
-        # travel between center and max
-        target = center + (angle / 180) * travel_pos
+        target = p0 + (angle / 180) * (p_max - p0)
     else:
-        # Travel between center and min
-        target = center + (angle / 180) * travel_neg
+        target = p0 + (-angle / 180) * (p_min - p0)
 
-    # modulo
-    target = target % modulo
+    target = round(target)
 
-    # Clamp final : respect min / max
-    if target < min_pos:
-        target = min_pos
-    if target > max_pos:
-        target = max_pos
+    return validate_position(motor_id, target)
 
-    return int(target)
 
 def go_to(driver, motor_id, angle, speed=50, delay=0.03):
+    """
+    FEURTDriver, int, float, int, float --> None
 
+    Move towards a virtual angle, using speed as the step size and delay in seconds.
     """
-    moves a motor to the given angle within the limits
-    and using a given speed
-    """
+
     target = convert_position(motor_id, angle)
-    current = driver.read_position(motor_id)
+    move_progressive(driver, motor_id, target, step=speed, delay=delay)
 
-    print(f"[INFO] Motor {motor_id} :go to {angle} motor position{target}")
 
-    if current < target:
-        step = abs(speed)
-    else:
-        step = -abs(speed)
+def center_all(driver, step=50, delay=0.05):
+    """
+    FEURTDriver, int, float --> None
 
-    pos = current
-    while True:
-        pos += step
+    Move the motors one after another to their calibrated centers.
+    """
 
-        if (step > 0 and pos >= target) or (step < 0 and pos <= target):
-            break
+    print("[INFO] Centering all motors")
 
-        limits = MOTOR_LIMITS[motor_id]
-        if not (limits['min'] <= pos <= limits['max']):
-            print(f"[WARNING] Engine limits exceeded {motor_id} : stop")
-            break
+    targets = {m: lim["center"] for m, lim in MOTOR_LIMITS.items()}
+    move_all_progressive(driver, targets, motor_order=list(MOTOR_LIMITS), step=step, delay=delay)
 
-        driver.move_motor(motor_id, pos)
-        time.sleep(delay)
+    print("[OK] Centering completed")
 
-    driver.move_motor(motor_id, target)
-    time.sleep(0.1)
 
 def position_0(driver):
     """
-    move all motors to position 0
+    FEURTDriver --> None
+
+    Return the arm to HOME_POSITION in the order 2, 4, 1, 6, 5, 3.
     """
-    print("[INFO] move motors in 0 position")
-    print("------------------------------------------------------------------")
 
-    # order of motors
-    motor_order = [2, 4, 1, 6, 5, 3]
-    step = 50
-    delay = 0.05
+    print("[INFO] Moving to home position")
 
-    for motor_id in motor_order:
-        limits = MOTOR_LIMITS[motor_id]
-        min_pos = limits["min"]
-        max_pos = limits["max"]
-        center = limits["center"]
-        modulo = limits["modulo"]
+    ordre = [2, 4, 1, 6, 5, 3]
+    move_all_progressive(driver, HOME_POSITION, motor_order=ordre, step=50, delay=0.05)
 
-        # choice of position depending on the engine
-        if motor_id == 1:
-            target = center
-        elif motor_id == 2:
-            target = min_pos
-        elif motor_id == 3:
-            travel = (max_pos - min_pos) % modulo
-            target = (min_pos +120 + (3 * travel) // 4) % modulo
-        elif motor_id == 4:
-            target = max_pos
-        elif motor_id == 5:
-            travel = (max_pos - min_pos) % modulo
-            target = (min_pos + travel // 4) % modulo  
-        elif motor_id == 6:
-            target = center
+    print("[OK] Home position reached")
 
-        print("=" * 60)
-        print(f"[INFO] Motor {motor_id} => go to {target}")
 
-        try:
-            current = driver.read_position(motor_id)
-        except RuntimeError:
-            print(f"[WARNING] Impossible to read {motor_id} => skip")
-            continue
+def relax_all(driver: FEURTDriver):
+    """
+    FEURTDriver --> None
 
-        print(f"[INFO] Current position of {motor_id} : {current}")
+    Disable torque on all motors through the driver.
+    """
 
-        if current < target:
-            step_value = abs(step)
+    driver.relax_all()
+
+
+def lock_all(driver: FEURTDriver):
+    """
+    FEURTDriver --> None
+
+    Check all encoder positions first, then enable torque on motors that are still relaxed.
+    """
+
+    for m in MOTOR_LIMITS:
+        p = driver.read_position(m, message=False)
+
+        validate_position(m, p)
+
+    for m in MOTOR_LIMITS:
+        if driver.read_register(m, 40) == 0:
+            driver.set_torque(m, True)
+
+        print(f"[INFO] Motor {m} locked")
+
+    print("[OK] All motors locked")
+
+
+def move_progressive(
+    driver: FEURTDriver,
+    motor_id: int,
+    target: int,
+    step=50,
+    delay=0.05,
+    tolerance=10,
+    timeout=5
+):
+    """
+    FEURTDriver, int, int, int, float, float, float --> None
+
+    Send successive encoder targets separated by delay seconds.
+    Then wait for the real motor to settle within tolerance before the timeout.
+    """
+
+    if not isinstance(step, int) or step <= 0:
+        raise ValueError("Invalid movement step")
+
+    if not isfinite(delay) or delay <= 0:
+        raise ValueError("Invalid movement delay")
+
+    if not isfinite(timeout) or timeout <= 0:
+        raise ValueError("Invalid movement timeout")
+
+    if not isfinite(tolerance) or tolerance < 0:
+        raise ValueError("Invalid position tolerance")
+
+    validate_position(motor_id, target)
+
+    p_mes = driver.read_position(motor_id, message=False)
+
+    validate_position(motor_id, p_mes)
+
+    print(f"[INFO] Motor {motor_id}: " f"{p_mes} -> {target}")
+
+    p = p_mes
+
+    while p != target:
+        if p < target:
+            p = min(p + step, target)
         else:
-            step_value = -abs(step)
+            p = max(p - step, target)
 
-        pos = current
-        while True:
-            pos += step_value
+        driver.move_motor(motor_id, p)
 
-            if (step_value > 0 and pos >= target) or (step_value < 0 and pos <= target):
-                break
+        time.sleep(delay)
 
-            if not (min_pos <= pos <= max_pos):
-                print(f"[WARNING] Position {pos} engine out of limits {motor_id} => stop")
-                break
+    t0 = time.perf_counter()
 
-            driver.move_motor(motor_id, pos)
-            time.sleep(delay)
+    while True:
+        state = driver.read_motor_state(motor_id)
+        p_mes = state["position"]
 
-        driver.move_motor(motor_id, target)
-        time.sleep(0.1)
+        if state["error"]:
+            raise RuntimeError(f"Motor {motor_id}: motor error")
 
-    print("[INFO] All motors are in 0 position")
-    print("------------------------------------------------------------------")
-        
-        
+        validate_position(motor_id, p_mes)
+
+        if (abs(p_mes - target) <= tolerance and not state["moving"]):
+            break
+
+        if time.perf_counter() - t0 > timeout:
+            raise TimeoutError(f"Motor {motor_id}: target not reached")
+
+        time.sleep(0.05)
+
+    print(f"[OK] Motor {motor_id}: " f"target reached ({p_mes})")
+
+
+def move_all_progressive(driver, targets, motor_order, step=50, delay=0.05):
+    """
+    FEURTDriver, dict, list, int, float --> None
+
+    Validate every requested and current position before moving the motors in the given order.
+    """
+
+    for m in motor_order:
+        validate_position(m, targets[m])
+
+        p_mes = driver.read_position(m, message=False)
+
+        validate_position(m, p_mes)
+
+    for m in motor_order:
+        move_progressive(driver, m, targets[m], step=step, delay=delay)
